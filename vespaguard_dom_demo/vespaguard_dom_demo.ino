@@ -1,11 +1,7 @@
-// Węzeł domowy – WERSJA DO PREZENTACJI: LoRa (ul) -> Wi-Fi -> Telegram.
+// Węzeł domowy – WERSJA DO PREZENTACJI: LoRa (ul) -> Wi-Fi -> backend VespaGuard.
 // Oparty na vespaguard_dom z zipa (ten sam protocol.h i lora_radio.h).
-// Zmiany względem oryginału:
-//   - brak 5-minutowej blokady alarmów: każdy alarm idzie na Telegram,
-//   - Telegram działa w osobnym zadaniu (rdzeń 0), więc ACK wychodzi od razu,
-//     nawet gdy trwa łączenie z api.telegram.org,
-//   - wyraźny log na Serial: [ODEBRANO] ... RSSI/SNR oraz [Telegram] wyslano / blad.
-//   - bramka do backendu VespaGuard: każdy węzeł LoRa = ul o ID VG-%04u (węzeł 1 -> VG-0001).
+//   - każdy alarm z ula -> POST /api/hives/VG-%04u/events {"alert":true} (węzeł 1 -> VG-0001),
+//   - HTTPS działa w osobnym zadaniu (rdzeń 0), więc ACK wychodzi od razu.
 // Wymagana biblioteka: ArduinoJson 7.x, RadioLib 7.x (nie 8.x).
 
 #include <Arduino.h>
@@ -25,9 +21,6 @@ void IRAM_ATTR onRx() { rx_flag = true; }
 
 // --- konfiguracja ---
 constexpr uint32_t HEARTBEAT_TIMEOUT_MS = 90UL * 60 * 1000;
-constexpr uint32_t TG_POLL_MS = 5000;
-constexpr size_t QUEUE_LEN = 16;
-constexpr size_t MSG_LEN = 256;
 
 // --- stan ---
 struct HiveSnapshot {
@@ -42,47 +35,6 @@ struct HiveSnapshot {
 
 uint32_t alarm_count = 0;
 
-// Kolejka wiadomości do Telegrama: pętla LoRa wkłada, zadanie Telegrama wysyła.
-struct Msg { char text[MSG_LEN]; };
-QueueHandle_t tg_queue;
-
-void enqueue(const String& msg) {
-  Serial.println("[do Telegrama] " + msg);
-  Msg m;
-  strlcpy(m.text, msg.c_str(), sizeof m.text);
-  if (xQueueSend(tg_queue, &m, 0) != pdTRUE) {  // pełna: porzuć najstarszą
-    Msg old;
-    xQueueReceive(tg_queue, &old, 0);
-    xQueueSend(tg_queue, &m, 0);
-  }
-}
-
-// --- Telegram ---
-// MVP: setInsecure() pomija weryfikację certyfikatu.
-bool tgRequest(const String& method, const String& body, JsonDocument* resp = nullptr) {
-  if (WiFi.status() != WL_CONNECTED) return false;
-  WiFiClientSecure client;
-  client.setInsecure();
-  HTTPClient http;
-  http.setTimeout(8000);
-  if (!http.begin(client, String("https://api.telegram.org/bot") + TG_BOT_TOKEN + "/" + method)) return false;
-  http.addHeader("Content-Type", "application/json");
-  int code = http.POST(body);
-  bool ok = code == 200;
-  if (!ok) Serial.printf("[Telegram] %s -> HTTP %d\n", method.c_str(), code);
-  if (ok && resp) ok = !deserializeJson(*resp, http.getString());
-  http.end();
-  return ok;
-}
-
-bool tgSend(const char* text) {
-  JsonDocument d;
-  d["chat_id"] = TG_CHAT_ID;
-  d["text"] = text;
-  String body;
-  serializeJson(d, body);
-  return tgRequest("sendMessage", body);
-}
 
 // --- formatowanie wiadomości ---
 const char* hiveStateName(uint8_t s) {
@@ -116,71 +68,6 @@ String formatStatus() {
   return b;
 }
 
-// Odpytuje Telegram o komendy (/status, /help).
-void pollTelegram() {
-  static uint32_t polled_at = 0;
-  static int64_t offset = 0;
-  if (millis() - polled_at < TG_POLL_MS) return;
-  polled_at = millis();
-  JsonDocument req, resp;
-  req["offset"] = offset;
-  req["timeout"] = 0;
-  String body;
-  serializeJson(req, body);
-  if (!tgRequest("getUpdates", body, &resp)) return;
-  for (JsonObject u : resp["result"].as<JsonArray>()) {
-    offset = u["update_id"].as<int64_t>() + 1;
-    String chat = String(u["message"]["chat"]["id"].as<int64_t>());
-    if (chat != TG_CHAT_ID) {
-      Serial.println("[Telegram] wiadomosc z obcego czatu, id = " + chat);
-      continue;
-    }
-    String text = u["message"]["text"] | "";
-    if (text.startsWith("/status")) enqueue(formatStatus());
-    else if (text.startsWith("/start") || text.startsWith("/help")) enqueue("Komendy: /status – stan ula.");
-  }
-}
-
-// Zadanie na rdzeniu 0: Wi-Fi + Telegram. Blokujące HTTPS nie opóźnia już ACK w pętli LoRa.
-void telegramTask(void*) {
-  uint32_t backoff_ms = 5000, next_try = 0, wifi_retry = 0;
-  bool wifi_reported = false;
-  for (;;) {
-    if (WiFi.status() != WL_CONNECTED) {
-      wifi_reported = false;
-      if (millis() - wifi_retry > 15000) {
-        wifi_retry = millis();
-        WiFi.reconnect();
-        Serial.println("[WiFi] brak polaczenia, ponawiam...");
-      }
-      vTaskDelay(pdMS_TO_TICKS(200));
-      continue;
-    }
-    if (!wifi_reported) {
-      wifi_reported = true;
-      Serial.print("[WiFi] polaczono, IP: ");
-      Serial.println(WiFi.localIP());
-    }
-
-    Msg m;
-    if ((int32_t)(millis() - next_try) >= 0 && xQueuePeek(tg_queue, &m, 0) == pdTRUE) {
-      uint32_t t0 = millis();
-      if (tgSend(m.text)) {
-        xQueueReceive(tg_queue, &m, 0);
-        Serial.printf("[Telegram] WYSLANO (%lu ms): %s\n", (unsigned long)(millis() - t0), m.text);
-        backoff_ms = 5000;
-      } else {
-        Serial.printf("[Telegram] blad wysylki, ponowie za %lu s\n", (unsigned long)(backoff_ms / 1000));
-        next_try = millis() + backoff_ms;
-        backoff_ms = min<uint32_t>(backoff_ms * 2, 60000);
-      }
-      continue;  // najpierw opróżnij kolejkę, potem odpytuj o komendy
-    }
-    pollTelegram();
-    vTaskDelay(pdMS_TO_TICKS(50));
-  }
-}
-
 // --- backend VespaGuard (HTTPS + JSON, instrukcja: message.txt) ---
 // Dom jest bramką: każdy węzeł LoRa (ul) dostaje w backendzie własne ID "VG-%04u" od numeru węzła,
 // np. węzeł 1 -> VG-0001. Rejestracja przy pierwszej ramce (i ponownie po 404), heartbeat co 5 min
@@ -189,7 +76,6 @@ void telegramTask(void*) {
 // BACKEND_URL – adres backendu, w secrets.h (nie w repo)
 constexpr uint32_t HEALTH_PERIOD_MS = 5UL * 60 * 1000;
 constexpr uint32_t ALL_CLEAR_MS = 10UL * 60 * 1000;
-constexpr uint8_t SIM_NODE = 99;               // ramki z "sim alarm" nie trafiają do backendu
 constexpr uint8_t EXPECTED_NODES[] = {1};      // rejestrowane od razu po starcie
 
 struct NodeInfo {
@@ -207,7 +93,6 @@ String hiveId(uint8_t node) {
 }
 
 void bEnqueue(BKind kind, uint8_t node, bool alert = false) {
-  if (node == SIM_NODE) return;
   BReq r{kind, node, alert, 0};
   if (xQueueSend(b_queue, &r, 0) != pdTRUE) Serial.println("[Backend] kolejka pelna, pomijam zadanie");
 }
@@ -215,10 +100,10 @@ void bEnqueue(BKind kind, uint8_t node, bool alert = false) {
 // Zwraca kod HTTP (<0 = błąd połączenia / timeout).
 int bPost(const String& path, const String& body) {
   WiFiClientSecure client;
-  client.setInsecure();  // MVP: bez weryfikacji certyfikatu (jak przy Telegramie)
+  client.setInsecure();  // MVP: bez weryfikacji certyfikatu
   HTTPClient http;
-  http.setConnectTimeout(60000);
-  http.setTimeout(60000);  // darmowy Render budzi się nawet 30-60 s
+  http.setConnectTimeout(15000);
+  http.setTimeout(15000);
   if (!http.begin(client, String(BACKEND_URL) + path)) return -1;
   http.addHeader("Content-Type", "application/json");
   int code = http.POST(body);
@@ -274,13 +159,29 @@ int bSend(const BReq& r) {
   return code;
 }
 
-// Zadanie na rdzeniu 0, osobne od Telegrama: wolny backend nie opóźnia powiadomień.
+// Zadanie na rdzeniu 0: Wi-Fi + backend. Blokujące HTTPS nie opóźnia ACK w pętli LoRa.
 void backendTask(void*) {
   static const uint32_t BACKOFF[] = {5000, 15000, 60000};
   uint32_t last_health = 0, next_try = 0;
   for (uint8_t n : EXPECTED_NODES) bEnqueue(B_REGISTER, n);
+  uint32_t wifi_retry = 0;
+  bool wifi_reported = false;
   for (;;) {
-    if (WiFi.status() != WL_CONNECTED) { vTaskDelay(pdMS_TO_TICKS(1000)); continue; }
+    if (WiFi.status() != WL_CONNECTED) {
+      wifi_reported = false;
+      if (millis() - wifi_retry > 15000) {
+        wifi_retry = millis();
+        WiFi.reconnect();
+        Serial.println("[WiFi] brak polaczenia, ponawiam...");
+      }
+      vTaskDelay(pdMS_TO_TICKS(200));
+      continue;
+    }
+    if (!wifi_reported) {
+      wifi_reported = true;
+      Serial.print("[WiFi] polaczono, IP: ");
+      Serial.println(WiFi.localIP());
+    }
 
     if (millis() - last_health >= HEALTH_PERIOD_MS) {
       last_health = millis();
@@ -340,7 +241,7 @@ void onFrame(const proto::Frame& f, float rssi, float snr) {
   NodeInfo& node = nodes[f.node_id];
   node.last_rx = millis();
   node.rssi = (int)lroundf(rssi);
-  if (!node.known && f.node_id != SIM_NODE) {
+  if (!node.known) {
     node.known = true;
     Serial.printf("[Backend] nowy wezel %u -> ID ula %s\n", f.node_id, hiveId(f.node_id).c_str());
     bEnqueue(B_HEALTH, f.node_id);  // pierwszy heartbeat od razu (rejestracja w razie potrzeby)
@@ -348,7 +249,7 @@ void onFrame(const proto::Frame& f, float rssi, float snr) {
   if (dup) return;
   if (hive.offline_notified) {
     hive.offline_notified = false;
-    enqueue("Węzeł przy ulu znów odpowiada.");
+    Serial.println("Węzeł przy ulu znów odpowiada.");
   }
 
   proto::Alarm a;
@@ -363,21 +264,21 @@ void onFrame(const proto::Frame& f, float rssi, float snr) {
              (unsigned long)alarm_count, a.threat == proto::THREAT_HORNET ? "szerszeń" : "zagrożenie",
              hiveId(f.node_id).c_str(),
              a.confidence_pct, a.hits, a.window, rssi);
-    enqueue(b);
+    Serial.println(b);
   } else if (proto::parse(f, s)) {
     hive.valid = true;
     hive.status = s;
     hive.status_at = millis();
     node.battery = batteryPct(s.battery_mv);
-    if (batteryPct(s.battery_mv) < 20) enqueue("Uwaga: bateria w ulu poniżej 20%. " + String(batteryPct(s.battery_mv)) + "%");
-    if (s.hive_state == proto::HIVE_SWARMING || s.hive_state == proto::HIVE_QUEENLESS) enqueue(formatStatus());
+    if (batteryPct(s.battery_mv) < 20) Serial.println("Uwaga: bateria w ulu poniżej 20%. " + String(batteryPct(s.battery_mv)) + "%");
+    if (s.hive_state == proto::HIVE_SWARMING || s.hive_state == proto::HIVE_QUEENLESS) Serial.println(formatStatus());
   }
 }
 
 void checkWatchdog() {
   if (hive.last_rx && !hive.offline_notified && millis() - hive.last_rx > HEARTBEAT_TIMEOUT_MS) {
     hive.offline_notified = true;
-    enqueue("Węzeł przy ulu nie odpowiada od ponad " + String(HEARTBEAT_TIMEOUT_MS / 60000) + " min.");
+    Serial.println("Węzeł przy ulu nie odpowiada od ponad " + String(HEARTBEAT_TIMEOUT_MS / 60000) + " min.");
   }
 }
 
@@ -389,14 +290,14 @@ void loraPoll() {
   else Serial.println("[LoRa] odebrano pakiet, ale nie nasza ramka (zly magic/CRC)");
 }
 
-// Symulator przez Serial: "sim alarm" – udaje alarm z ula (bez radia), do sprawdzenia samego Telegrama.
+// Symulator przez Serial: "sim alarm" – udaje alarm z ula (bez radia), wysyła alert:true dla VG-0001.
 void serialSim() {
   if (!Serial.available()) return;
   String line = Serial.readStringUntil('\n');
   line.trim();
   static uint8_t seq = 0;
   if (line == "sim alarm") {
-    proto::Frame f = proto::make(proto::Alarm{proto::THREAT_HORNET, 91, 4, 5}, 99, ++seq);
+    proto::Frame f = proto::make(proto::Alarm{proto::THREAT_HORNET, 91, 4, 5}, 1, ++seq);
     onFrame(f, 0, 0);
   }
 }
@@ -404,14 +305,11 @@ void serialSim() {
 void setup() {
   Serial.begin(115200);
   delay(2000);
-  tg_queue = xQueueCreate(QUEUE_LEN, sizeof(Msg));
+  b_queue = xQueueCreate(32, sizeof(BReq));  // przed pierwszą ramką z LoRa
   WiFi.mode(WIFI_STA);
   WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
   Serial.printf("[WiFi] lacze z siecia \"%s\"...\n", WIFI_SSID);
   lora::begin(radio, onRx);
-  enqueue("Węzeł domowy uruchomiony (wersja demo).");
-  xTaskCreatePinnedToCore(telegramTask, "telegram", 16384, nullptr, 1, nullptr, 0);
-  b_queue = xQueueCreate(32, sizeof(BReq));
   xTaskCreatePinnedToCore(backendTask, "backend", 16384, nullptr, 1, nullptr, 0);
 }
 

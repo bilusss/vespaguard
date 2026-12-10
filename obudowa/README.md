@@ -1,10 +1,15 @@
-# Obudowa B (v2) – druk 3D
+# Obudowy – druk 3D
 
-Plik: `VespaGuard_obudowy_v2_B.3mf` – dwie części ułożone na jednej płycie 148 × 190 mm:
-- `B_body` – korpus,
-- `B_lid` – pokrywka.
+Urządzenie przy ulu ma dwie obudowy: A (ogniwa i zasilanie, pod panelem) i B (XIAO, mikrofon, karta SD, przy wylocie).
 
-Pasuje na drukarki Bambu Lab X2D i H2C.
+| Plik | Część | Wymiary (mm) |
+|---|---|---|
+| `A_body.stl` | korpus A | 192 × 116 × 38 |
+| `A_lid.stl` | pokrywka A | 192 × 92 × 6 |
+| `B_body.stl` | korpus B | 148 × 102 × 40 |
+| `B_lid.stl` | pokrywka B | 148 × 78 × 6 |
+
+`VespaGuard_obudowy_v2_B.3mf` to obie części obudowy B ułożone na jednej płycie 148 × 190 mm. Pasuje na drukarki Bambu Lab X2D i H2C.
 
 ## Ustawienia w Bambu Studio
 | Parametr | Wartość |
@@ -17,6 +22,6 @@ Pasuje na drukarki Bambu Lab X2D i H2C.
 | Brim | 5 mm |
 | Supporty | brak |
 
-Nie klikać **Arrange** – części są już ułożone na płycie.
+W pliku 3MF nie klikać **Arrange**, części są już ułożone na płycie.
 
-Plik to sam model (siatka), bez zapisanych ustawień druku, więc parametry trzeba ustawić ręcznie jak w tabeli.
+Plik 3MF to sam model (siatka), bez zapisanych ustawień druku, więc parametry trzeba ustawić ręcznie jak w tabeli.
